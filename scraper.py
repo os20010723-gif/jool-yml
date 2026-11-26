@@ -43,13 +43,18 @@ def clean_price(value):
 def sitemap_categories():
     soup = get_soup(SITEMAP)
     urls = []
-   for loc in soup.find_all("loc"):
-    u = text_of(loc)
-    if u.startswith("https://jool.ru/"):
-        u = u.replace("https://jool.ru/", "http://jool.ru/", 1)
-    path = urlparse(u).path.lower()
-    if re.search(r"/category[_-]?\d+\.html$", path):
-        urls.append(u)
+
+    for loc in soup.find_all("loc"):
+        u = text_of(loc)
+
+        if u.startswith("https://jool.ru/"):
+            u = u.replace("https://jool.ru/", "http://jool.ru/", 1)
+
+        path = urlparse(u).path.lower()
+
+        if re.search(r"/category[_-]?\d+\.html$", path):
+            urls.append(u)
+
     return sorted(set(urls))
 
 def category_pages(first_url):
