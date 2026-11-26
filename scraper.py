@@ -4,6 +4,17 @@ import re, time, html, logging, os
 from datetime import datetime, timezone
 from urllib.parse import urljoin, urlparse, urldefrag
 import requests
+import ssl
+from requests.adapters import HTTPAdapter
+
+class TLSAdapter(HTTPAdapter):
+    def init_poolmanager(self, connections, maxsize, block=False, **kwargs):
+        context = ssl.create_default_context()
+        context.set_ciphers("DEFAULT@SECLEVEL=1")
+        kwargs["ssl_context"] = context
+        return super().init_poolmanager(
+            connections, maxsize, block=block, **kwargs
+        )
 from bs4 import BeautifulSoup
 from xml.etree.ElementTree import Element, SubElement, ElementTree
 
@@ -15,6 +26,7 @@ DELAY = 1.0
 TIMEOUT = 25
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 session = requests.Session()
+session.mount("https://jool.ru/", TLSAdapter())
 session.headers.update(HEADERS)
 
 def get_soup(url):
