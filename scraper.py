@@ -1,79 +1,46 @@
 
-#!/usr/bin/env python3
-import os
 import re
+import os
 import time
 import logging
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
 from xml.etree.ElementTree import Element, SubElement, ElementTree
 
-import requests
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
 
 BASE = "https://jool.ru/"
-SITEMAP = urljoin(BASE, "sitemap.xml")
 OUT = "docs/yml.xml"
-
 DELAY = 1
-TIMEOUT = 25
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(levelname)s: %(message)s"
-)
-
-session = requests.Session()
-session.headers.update({
-    "User-Agent": "Mozilla/5.0 (compatible; JoolYmlFeedBot/1.0)"
-})
+logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
 
-def get_soup(url):
-    time.sleep(DELAY)
-    response = session.get(url, timeout=TIMEOUT)
-    response.raise_for_status()
-
-    if not response.encoding or response.encoding.lower() == "iso-8859-1":
-        response.encoding = response.apparent_encoding
-
-    return BeautifulSoup(response.text, "html.parser")
+def absolute_url(url):
+    return urljoin(BASE, url.strip()) if url else ""
 
 
 def text_of(node):
     return node.get_text(" ", strip=True) if node else ""
 
 
-def absolute_url(url):
-    if not url:
-        return ""
-    return urljoin(BASE, url.strip())
-
-
 def clean_price(value):
-    if not value:
-        return ""
-    match = re.search(r"\d[\d\s\u00a0\u202f]*(?:[.,]\d{1,2})?", value)
+    match = re.search(r"\d[\d\s\u00a0\u202f]*(?:[.,]\d{1,2})?", value or "")
     if not match:
         return ""
-    return re.sub(r"\s+", "", match.group(0).replace("\u00a0", "").replace("\u202f", "")).replace(",", ".")
+    return re.sub(r"\s+", "", match.group(0)).replace(",", ".")
 
 
-def sitemap_categories():
-    soup = get_soup(SITEMAP)
-    result = set()
-
-    for loc in soup.find_all("loc"):
-        url = text_of(loc)
-        path = urlparse(url).path.lower()
-
-        if re.search(r"/category[_-]?\d+\.html$", path):
-            result.add(url)
-
-    return sorted(result)
+def get_soup(page, url):
+    time.sleep(DELAY)
+    response = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    if not response or response.status >= 400:
+        raise RuntimeError(f"Не удалось открыть {url}")
+    return BeautifulSoup(page.content(), "html.parser")
 
 
-def category_id_from_url(url):
+def category_id(url):
     match = re.search(
         r"/category[_-]?(\d+)(?:_offset_\d+)?(?:/|\.html)?$",
         urlparse(url).path,
@@ -82,200 +49,161 @@ def category_id_from_url(url):
     return match.group(1) if match else None
 
 
-def category_pages(first_url):
-    category_id = category_id_from_url(first_url)
+def get_categories(soup):
+    result = set()
+    for loc in soup.find_all("loc"):
+        url = text_of(loc)
+        if re.search(r"/category[_-]?\d+\.html$", urlparse(url).path, re.I):
+            result.add(url)
+    return sorted(result)
+
+
+def category_pages(page, first_url):
+    cid = category_id(first_url)
     queue = [first_url]
     seen = set()
 
     while queue:
         url = queue.pop(0)
-
         if url in seen:
             continue
-
         seen.add(url)
 
         try:
-            soup = get_soup(url)
-        except Exception as error:
-            logging.warning("Не удалось открыть страницу %s: %s", url, error)
+            soup = get_soup(page, url)
+        except Exception as e:
+            logging.warning("Ошибка страницы %s: %s", url, e)
             continue
 
-        yield url, soup
+        yield soup
 
-        # Берём ссылки пагинации только этой категории
-        for link in soup.select("ul.pagination a[href]"):
-            next_url = absolute_url(link.get("href"))
-
-            if category_id_from_url(next_url) != category_id:
-                continue
-
-            if next_url not in seen:
+        for a in soup.select("ul.pagination a[href]"):
+            next_url = absolute_url(a.get("href"))
+            if category_id(next_url) == cid and next_url not in seen:
                 queue.append(next_url)
 
 
-def parse_products(soup, category_id):
+def parse_products(soup, cid):
     for card in soup.select("div.catalog-item"):
-        title_link = card.select_one("a.title[href]")
-        if not title_link:
-            title_link = card.select_one('a[href*="product_"]')
-
-        name_node = card.select_one('[itemprop="name"]')
-        name = text_of(name_node)
-
-        if not name:
-            name = text_of(title_link)
-
-        if not name or not title_link:
+        link = card.select_one("a.title[href]") or card.select_one('a[href*="product_"]')
+        if not link:
             continue
 
-        product_url = absolute_url(title_link.get("href"))
-
-        match = re.search(r"product_(\d+)\.html", product_url)
-        if not match:
-            match = re.search(r"catalog-item-(\d+)", str(card))
-
+        url = absolute_url(link.get("href"))
+        match = re.search(r"product_(\d+)\.html", url)
         if not match:
             continue
 
-        product_id = match.group(1)
+        pid = match.group(1)
+        name = text_of(card.select_one('[itemprop="name"]')) or text_of(link)
+        price = clean_price(text_of(card.select_one("span.price")))
+        sku = text_of(card.select_one("span.articul b")) or pid
+        availability = text_of(card.select_one("span.avail")).lower()
 
-        sku_node = card.select_one("span.articul b")
-        sku = text_of(sku_node) or product_id
-
-        price_node = card.select_one("span.price")
-        price = clean_price(text_of(price_node))
-
-        availability_text = text_of(card.select_one("span.avail")).lower()
-
-        if "в наличии" in availability_text and "нет в наличии" not in availability_text:
-            available = "true"
-        else:
-            available = "false"
-
-        description = text_of(
-            card.select_one(".short-info[itemprop='description']")
+        available = (
+            "true"
+            if "в наличии" in availability and "нет в наличии" not in availability
+            else "false"
         )
 
-        yield {
-            "id": product_id,
-            "sku": sku,
-            "url": product_url,
-            "name": name,
-            "price": price,
-            "available": available,
-            "description": description,
-            "category_id": category_id,
-        }
+        description = text_of(card.select_one(".short-info"))
+
+        if name:
+            yield {
+                "id": pid,
+                "sku": sku,
+                "url": url,
+                "name": name,
+                "price": price,
+                "available": available,
+                "description": description,
+                "category_id": cid
+            }
 
 
-def add_text(parent, tag, value):
+def add(parent, tag, value):
     if value:
         SubElement(parent, tag).text = str(value)
 
 
 def build_feed(products, categories):
-    root = Element(
-        "yml_catalog",
-        date=datetime.now().strftime("%Y-%m-%d %H:%M")
-    )
-
+    root = Element("yml_catalog", date=datetime.now().strftime("%Y-%m-%d %H:%M"))
     shop = SubElement(root, "shop")
-    add_text(shop, "name", "Jool")
-    add_text(shop, "company", "Jool")
-    add_text(shop, "url", BASE)
+
+    add(shop, "name", "Jool")
+    add(shop, "company", "Jool")
+    add(shop, "url", BASE)
 
     currencies = SubElement(shop, "currencies")
     SubElement(currencies, "currency", id="RUB", rate="1")
 
-    category_element = SubElement(shop, "categories")
-
-    for category_id, category_name in sorted(categories.items()):
-        SubElement(
-            category_element,
-            "category",
-            id=str(category_id)
-        ).text = category_name
+    cats = SubElement(shop, "categories")
+    for cid, name in sorted(categories.items()):
+        SubElement(cats, "category", id=cid).text = name
 
     offers = SubElement(shop, "offers")
 
-    for product in products:
-        if not product["price"]:
-            logging.warning(
-                "Пропущен товар без цены: %s",
-                product["name"]
-            )
+    for p in products:
+        if not p["price"]:
+            logging.warning("Пропущен товар без цены: %s", p["name"])
             continue
 
         offer = SubElement(
-            offers,
-            "offer",
-            id=product["id"],
-            available=product["available"]
+            offers, "offer",
+            id=p["id"],
+            available=p["available"]
         )
 
-        add_text(offer, "url", product["url"])
-        add_text(offer, "price", product["price"])
-        add_text(offer, "currencyId", "RUB")
-        add_text(offer, "categoryId", product["category_id"])
-        add_text(offer, "name", product["name"])
-        add_text(offer, "vendorCode", product["sku"])
-        add_text(offer, "description", product["description"])
+        add(offer, "url", p["url"])
+        add(offer, "price", p["price"])
+        add(offer, "currencyId", "RUB")
+        add(offer, "categoryId", p["category_id"])
+        add(offer, "name", p["name"])
+        add(offer, "vendorCode", p["sku"])
+        add(offer, "description", p["description"])
 
     os.makedirs("docs", exist_ok=True)
-
-    ElementTree(root).write(
-        OUT,
-        encoding="utf-8",
-        xml_declaration=True
-    )
-
-    logging.info("Фид записан: %s", OUT)
+    ElementTree(root).write(OUT, encoding="utf-8", xml_declaration=True)
+    logging.info("Фид создан: %s", OUT)
 
 
 def main():
-    logging.info("Получаем список категорий...")
-    category_urls = sitemap_categories()
-
-    logging.info("Найдено категорий: %d", len(category_urls))
-
-    categories = {}
     products = {}
+    categories = {}
 
-    for number, category_url in enumerate(category_urls, 1):
-        category_id = category_id_from_url(category_url)
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
 
-        if not category_id:
-            continue
+        logging.info("Открываем sitemap...")
+        sitemap = get_soup(page, urljoin(BASE, "sitemap.xml"))
+        urls = get_categories(sitemap)
 
-        logging.info(
-            "Категория %d из %d: %s",
-            number,
-            len(category_urls),
-            category_url
-        )
+        logging.info("Найдено категорий: %d", len(urls))
 
-        for page_url, soup in category_pages(category_url):
-            category_name = text_of(soup.select_one("h1"))
+        for number, url in enumerate(urls, 1):
+            cid = category_id(url)
+            if not cid:
+                continue
 
-            if not category_name:
-                category_name = "Категория " + category_id
+            logging.info("Категория %d/%d: %s", number, len(urls), url)
 
-            categories.setdefault(category_id, category_name)
+            for soup in category_pages(page, url):
+                name = text_of(soup.select_one("h1")) or f"Категория {cid}"
+                categories.setdefault(cid, name)
 
-            for product in parse_products(soup, category_id):
-                products.setdefault(product["id"], product)
+                for product in parse_products(soup, cid):
+                    products.setdefault(product["id"], product)
 
-        logging.info("Найдено товаров: %d", len(products))
+            logging.info("Товаров найдено: %d", len(products))
+
+        browser.close()
 
     if not products:
-        raise SystemExit(
-            "Товары не найдены. Проверьте доступность сайта и HTML."
-        )
+        raise RuntimeError("Товары не найдены. Проверьте доступность сайта.")
 
     build_feed(list(products.values()), categories)
-
-    logging.info("Готово! Всего товаров: %d", len(products))
+    logging.info("Всего найдено товаров: %d", len(products))
 
 
 if __name__ == "__main__":
