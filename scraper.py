@@ -56,8 +56,7 @@ def get_categories(soup):
         if re.search(r"/category[_-]?\d+\.html$", urlparse(url).path, re.I):
             result.add(url)
     return sorted(result)
-
-
+    
 def category_pages(page, first_url):
     cid = category_id(first_url)
     queue = [first_url]
@@ -69,11 +68,23 @@ def category_pages(page, first_url):
             continue
         seen.add(url)
 
-        try:
-            soup = get_soup(page, url)
-        except Exception as e:
-            logging.warning("Ошибка страницы %s: %s", url, e)
-            continue
+        soup = None
+
+        for attempt in range(1, 4):
+            try:
+                soup = get_soup(page, url)
+                break
+            except Exception as e:
+                logging.warning(
+                    "Ошибка страницы %s, попытка %d из 3: %s",
+                    url, attempt, e
+                )
+                time.sleep(5 * attempt)
+
+        if soup is None:
+            raise RuntimeError(
+                f"Не удалось загрузить страницу после 3 попыток: {url}"
+            )
 
         yield soup
 
@@ -81,7 +92,6 @@ def category_pages(page, first_url):
             next_url = absolute_url(a.get("href"))
             if category_id(next_url) == cid and next_url not in seen:
                 queue.append(next_url)
-
 
 def parse_products(soup, cid):
     for card in soup.select("div.catalog-item"):
