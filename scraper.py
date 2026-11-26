@@ -81,10 +81,12 @@ def category_pages(page, first_url):
                 )
                 time.sleep(5 * attempt)
 
-        if soup is None:
-            raise RuntimeError(
-                f"Не удалось загрузить страницу после 3 попыток: {url}"
+           if soup is None:
+            logging.error(
+                "Категория пропущена после 3 неудачных попыток: %s",
+                url
             )
+            continue
 
         yield soup
 
